@@ -33,6 +33,22 @@ pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANG
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
+    let ch = wparam.0;
+    if ch == VK_SPACE.0 as usize {
+        return false;
+    }
+    if ch == VK_RETURN.0 as usize && is_iconic {
+        return false;
+    }
+    true
+}
+
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let cmd = (wparam.0 & 0xFFF0) as u32;
+    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -152,6 +168,8 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
+            WM_SYSCOMMAND => self.handle_syscommand_msg(wparam, lparam),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -432,10 +450,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+        let virtual_key = VIRTUAL_KEY(wparam.loword());
+        let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+
+        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = self.state.callbacks.input.take()?;
+        }) else {
+            return suppress_system_menu.then_some(0);
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return suppress_system_menu.then_some(0);
+        };
 
         func(input);
         self.state.callbacks.input.set(Some(func));
@@ -497,6 +522,17 @@ impl WindowsWindowInner {
         });
 
         Some(0)
+    }
+
+    fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        // SAFETY: `handle` is this window, live while its own message is dispatched; `IsIconic`
+        // only reads its state.
+        let is_iconic = unsafe { IsIconic(handle).as_bool() };
+        should_suppress_syschar(wparam, is_iconic).then_some(0)
+    }
+
+    fn handle_syscommand_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        should_suppress_syscommand(wparam, lparam).then_some(0)
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
@@ -1992,10 +2028,17 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{
+        hidden_titlebar_getobject_result, should_suppress_syschar, should_suppress_syscommand,
+    };
     use windows::Win32::{
-        Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        Foundation::{E_NOINTERFACE, LPARAM, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE},
+            WindowsAndMessaging::{
+                OBJID_CLIENT, OBJID_TITLEBAR, SC_CLOSE, SC_KEYMENU, SC_MINIMIZE, SC_MOUSEMENU,
+            },
+        },
     };
 
     #[test]
@@ -2022,5 +2065,50 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn syschar_suppression_keeps_alt_space_and_minimized_alt_enter() {
+        assert!(should_suppress_syschar(WPARAM('v' as usize), false));
+        assert!(should_suppress_syschar(WPARAM('c' as usize), false));
+        assert!(should_suppress_syschar(WPARAM('V' as usize), false));
+        assert!(should_suppress_syschar(WPARAM(VK_RETURN.0 as usize), false));
+
+        assert!(!should_suppress_syschar(WPARAM(VK_SPACE.0 as usize), false));
+        assert!(!should_suppress_syschar(WPARAM(VK_SPACE.0 as usize), true));
+        assert!(!should_suppress_syschar(WPARAM(VK_RETURN.0 as usize), true));
+    }
+
+    #[test]
+    fn syscommand_suppression_masks_sc_keymenu_except_alt_space() {
+        assert!(should_suppress_syscommand(
+            WPARAM(SC_KEYMENU as usize),
+            LPARAM('v' as isize)
+        ));
+        assert!(should_suppress_syscommand(
+            WPARAM(SC_KEYMENU as usize),
+            LPARAM(0)
+        ));
+        assert!(should_suppress_syscommand(
+            WPARAM((SC_KEYMENU as usize) | 0x0002),
+            LPARAM('v' as isize)
+        ));
+
+        assert!(!should_suppress_syscommand(
+            WPARAM(SC_KEYMENU as usize),
+            LPARAM(VK_SPACE.0 as isize)
+        ));
+        assert!(!should_suppress_syscommand(
+            WPARAM(SC_CLOSE as usize),
+            LPARAM(0)
+        ));
+        assert!(!should_suppress_syscommand(
+            WPARAM(SC_MINIMIZE as usize),
+            LPARAM(0)
+        ));
+        assert!(!should_suppress_syscommand(
+            WPARAM(SC_MOUSEMENU as usize),
+            LPARAM(0)
+        ));
     }
 }
