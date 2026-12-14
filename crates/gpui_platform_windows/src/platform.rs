@@ -1927,6 +1927,47 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{AppContext, Application, Empty, WindowOptions};
+
+        use super::{WindowsPlatform, window_from_hwnd};
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let weak_platform = Rc::downgrade(&platform);
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform.clone()).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let result = window.await.and_then(|_| {
+                        let windows = platform.raw_window_handles.read();
+                        let hwnd = windows.first().context("no registered window")?.as_raw();
+                        let inner = window_from_hwnd(hwnd).context("missing native window")?;
+                        Ok(Rc::downgrade(&inner))
+                    });
+                    *outcome.borrow_mut() = Some(result);
+                    // Leave the window open so shutdown, not a close event, drops it.
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+
+        let window = outcome.take().context("launch task did not run")??;
+        assert!(
+            weak_platform.upgrade().is_none(),
+            "platform retained after quit"
+        );
+        assert!(window.upgrade().is_none(), "window retained after quit");
+        Ok(())
+    }
+
     #[cfg(not(feature = "d3d11"))]
     #[test]
     fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
