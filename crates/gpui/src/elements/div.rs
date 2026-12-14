@@ -1461,6 +1461,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set the popup type controlled by this element (maps to AccessKit's `has_popup`).
+    fn aria_has_popup(mut self, has_popup: accesskit::HasPopup) -> Self {
+        self.interactivity().aria.has_popup = Some(has_popup);
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2216,6 +2222,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
+    pub(crate) has_popup: Option<accesskit::HasPopup>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -3707,6 +3714,9 @@ impl Interactivity {
         }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
+        }
+        if let Some(has_popup) = self.aria.has_popup {
+            node.set_has_popup(has_popup);
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
@@ -5734,6 +5744,22 @@ mod tests {
         let mut reenabled_node = accesskit::Node::new(accesskit::Role::Switch);
         reenabled_element.write_a11y_info(&mut reenabled_node);
         assert!(!reenabled_node.is_disabled());
+    }
+
+    #[test]
+    fn test_aria_has_popup_builder_writes_has_popup() {
+        let default_element = div().id("menu-trigger").role(accesskit::Role::Button);
+        let mut default_node = accesskit::Node::new(accesskit::Role::Button);
+        default_element.write_a11y_info(&mut default_node);
+        assert_eq!(default_node.has_popup(), None);
+
+        let popup_element = div()
+            .id("menu-trigger")
+            .role(accesskit::Role::Button)
+            .aria_has_popup(crate::HasPopup::Menu);
+        let mut popup_node = accesskit::Node::new(accesskit::Role::Button);
+        popup_element.write_a11y_info(&mut popup_node);
+        assert_eq!(popup_node.has_popup(), Some(accesskit::HasPopup::Menu));
     }
 
     #[test]

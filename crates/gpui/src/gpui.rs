@@ -107,7 +107,7 @@ pub mod private {
 
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
-pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
+pub use accesskit::{Action as AccessibleAction, HasPopup, Orientation, Role, Toggled};
 pub use action::*;
 pub use anyhow::Result;
 pub use app::*;
