@@ -80,6 +80,8 @@ pub struct WindowsPlatform {
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    shutting_down: Cell<bool>,
+    pending_window_destructions: Cell<usize>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -610,24 +612,36 @@ impl Platform for WindowsPlatform {
         on_finish_launching();
 
         let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !self.inner.shutting_down.get() || self.inner.pending_window_destructions.get() != 0 {
+            // SAFETY: msg is writable and we retrieve messages for the calling thread.
+            if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                // Shutdown drops the windows, but their HWNDs are destroyed by foreground
+                // tasks. Keep pumping messages until those tasks finish: an active native
+                // dialog can synchronously message its owner while it cancels.
+                if !self.inner.shutting_down.replace(true) {
+                    self.inner.with_callback(
+                        |callbacks| &callbacks.quit,
+                        |callback| {
+                            callback();
+                        },
+                    );
+                }
+                continue;
+            }
+            // SAFETY: GetMessageW initialized msg on this thread.
+            unsafe {
                 if !self.inner.translate_accelerator(&msg) {
                     _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
         }
-
-        self.inner.with_callback(
-            |callbacks| &callbacks.quit,
-            |callback| {
-                callback();
-            },
-        );
     }
 
     fn quit(&self) {
+        if self.inner.shutting_down.get() {
+            return;
+        }
         self.foreground_executor()
             .spawn(async { unsafe { PostQuitMessage(0) } })
             .detach();
@@ -763,6 +777,7 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
         let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
@@ -1181,6 +1196,8 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
+            shutting_down: Cell::new(false),
+            pending_window_destructions: Cell::new(0),
             foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
             dispatcher,
             validation_number: context.validation_number,
@@ -1301,6 +1318,20 @@ impl WindowsPlatformInner {
         // we may get to gracefully shut down the app before we're terminated by the OS.
         unsafe { PostQuitMessage(0) };
         Some(0)
+    }
+
+    /// A window leaves the registry before its HWND is destroyed, so track the
+    /// task separately, even when the close starts before WM_QUIT.
+    pub(crate) fn track_window_destruction(self: &Rc<Self>) -> impl Drop + use<> {
+        self.pending_window_destructions.update(|count| count + 1);
+        let platform = Rc::downgrade(self);
+        gpui_util::defer(move || {
+            if let Some(platform) = platform.upgrade() {
+                platform
+                    .pending_window_destructions
+                    .update(|count| count - 1);
+            }
+        })
     }
 
     pub(crate) fn unregister_window(&self, hwnd: HWND) {

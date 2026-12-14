@@ -676,11 +676,17 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
+        let destruction = self
+            .inner
+            .platform
+            .upgrade()
+            .map(|platform| platform.track_window_destruction());
         // clone this `Rc` to prevent early release of the pointer
         let this = self.inner.clone();
         self.inner
             .executor
             .spawn(async move {
+                let _destruction = destruction;
                 this.dialog_owner.when_idle().await;
                 if this.destroyed.get() {
                     return;
