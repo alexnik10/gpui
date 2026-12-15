@@ -1655,6 +1655,13 @@ struct ModifierState {
     saw_other_input: bool,
 }
 
+impl ModifierState {
+    fn reset(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.saw_other_input = true;
+    }
+}
+
 /// Tracks input event timestamps to determine if input is arriving at a high rate.
 /// Used for selective VRR (Variable Refresh Rate) optimization.
 #[derive(Clone, Debug)]
@@ -2565,10 +2572,7 @@ impl Window {
                         }
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
-                        window.pending_modifier = ModifierState {
-                            modifiers: window.modifiers,
-                            saw_other_input: true,
-                        };
+                        window.pending_modifier.reset(window.modifiers);
                         window
                             .activation_observers
                             .clone()
@@ -6792,20 +6796,14 @@ impl Window {
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
-            }
-            PlatformInput::MousePressure(mouse_pressure) => {
-                self.pending_modifier.saw_other_input = true;
-                PlatformInput::MousePressure(mouse_pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
@@ -6813,20 +6811,18 @@ impl Window {
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
                 if self.capslock != modifiers_changed.capslock {
-                    self.pending_modifier.saw_other_input = true;
+                    self.pending_modifier.reset(modifiers_changed.modifiers);
                 }
                 self.modifiers = modifiers_changed.modifiers;
                 self.capslock = modifiers_changed.capslock;
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = pinch.position;
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
@@ -6883,12 +6879,7 @@ impl Window {
                     PlatformInput::FileDrop(FileDropEvent::Ended)
                 }
             },
-            PlatformInput::Touch(touch) => {
-                self.pending_modifier.saw_other_input = true;
-                PlatformInput::Touch(touch)
-            }
             PlatformInput::LongPress(long_press) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
                     long_press.start_position
                 } else {
@@ -6900,16 +6891,35 @@ impl Window {
                 PlatformInput::LongPress(long_press)
             }
             PlatformInput::TouchDrag(touch_drag) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = touch_drag.start_position;
                 PlatformInput::TouchDrag(touch_drag)
             }
             PlatformInput::BackGesture(back) => {
-                self.pending_modifier.saw_other_input = true;
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
+            PlatformInput::MousePressure(_)
+            | PlatformInput::Touch(_)
+            | PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_) => event,
+        };
+
+        self.pending_modifier.saw_other_input |= match &event {
+            PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
+            PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::Touch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::KeyDown(_) => true,
+            PlatformInput::MouseExited(_)
+            | PlatformInput::FileDrop(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_) => false,
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
@@ -7213,8 +7223,7 @@ impl Window {
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
             if !self.active.get() {
-                self.pending_modifier.modifiers = event.modifiers;
-                self.pending_modifier.saw_other_input = true;
+                self.pending_modifier.reset(event.modifiers);
             } else {
                 if event.modifiers.number_of_modifiers() == 0
                     && self.pending_modifier.modifiers.number_of_modifiers() == 1
@@ -7251,7 +7260,6 @@ impl Window {
                 self.pending_modifier.modifiers = event.modifiers
             }
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
-            self.pending_modifier.saw_other_input = true;
             keystroke = Some(key_down_event.keystroke.clone());
             if key_down_event.keystroke.key_char.is_some()
                 && matches!(
