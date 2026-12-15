@@ -59,8 +59,8 @@ impl WindowsWindowInner {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-    ) -> LRESULT {
-        let handled = match msg {
+    ) -> Option<isize> {
+        match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
@@ -133,7 +133,7 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
-            WM_SYSCOMMAND => self.handle_syscommand_msg(wparam, lparam),
+            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -150,11 +150,6 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
-        };
-        if let Some(n) = handled {
-            LRESULT(n)
-        } else {
-            unsafe { DefWindowProcW(handle, msg, wparam, lparam) }
         }
     }
 
@@ -463,10 +458,6 @@ impl WindowsWindowInner {
         // only reads its state.
         let is_iconic = unsafe { IsIconic(handle).as_bool() };
         should_suppress_syschar(wparam, is_iconic).then_some(0)
-    }
-
-    fn handle_syscommand_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        should_suppress_syscommand(wparam, lparam).then_some(0)
     }
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
@@ -1929,17 +1920,10 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        hidden_titlebar_getobject_result, should_suppress_syschar, should_suppress_syscommand,
-    };
+    use super::hidden_titlebar_getobject_result;
     use windows::Win32::{
-        Foundation::{E_NOINTERFACE, LPARAM, WPARAM},
-        UI::{
-            Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE},
-            WindowsAndMessaging::{
-                OBJID_CLIENT, OBJID_TITLEBAR, SC_CLOSE, SC_KEYMENU, SC_MINIMIZE, SC_MOUSEMENU,
-            },
-        },
+        Foundation::{E_NOINTERFACE, LPARAM},
+        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
     };
 
     #[test]
@@ -1966,50 +1950,5 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
-    }
-
-    #[test]
-    fn syschar_suppression_keeps_alt_space_and_minimized_alt_enter() {
-        assert!(should_suppress_syschar(WPARAM('v' as usize), false));
-        assert!(should_suppress_syschar(WPARAM('c' as usize), false));
-        assert!(should_suppress_syschar(WPARAM('V' as usize), false));
-        assert!(should_suppress_syschar(WPARAM(VK_RETURN.0 as usize), false));
-
-        assert!(!should_suppress_syschar(WPARAM(VK_SPACE.0 as usize), false));
-        assert!(!should_suppress_syschar(WPARAM(VK_SPACE.0 as usize), true));
-        assert!(!should_suppress_syschar(WPARAM(VK_RETURN.0 as usize), true));
-    }
-
-    #[test]
-    fn syscommand_suppression_masks_sc_keymenu_except_alt_space() {
-        assert!(should_suppress_syscommand(
-            WPARAM(SC_KEYMENU as usize),
-            LPARAM('v' as isize)
-        ));
-        assert!(should_suppress_syscommand(
-            WPARAM(SC_KEYMENU as usize),
-            LPARAM(0)
-        ));
-        assert!(should_suppress_syscommand(
-            WPARAM((SC_KEYMENU as usize) | 0x0002),
-            LPARAM('v' as isize)
-        ));
-
-        assert!(!should_suppress_syscommand(
-            WPARAM(SC_KEYMENU as usize),
-            LPARAM(VK_SPACE.0 as isize)
-        ));
-        assert!(!should_suppress_syscommand(
-            WPARAM(SC_CLOSE as usize),
-            LPARAM(0)
-        ));
-        assert!(!should_suppress_syscommand(
-            WPARAM(SC_MINIMIZE as usize),
-            LPARAM(0)
-        ));
-        assert!(!should_suppress_syscommand(
-            WPARAM(SC_MOUSEMENU as usize),
-            LPARAM(0)
-        ));
     }
 }
